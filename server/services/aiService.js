@@ -1,4 +1,9 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
+import {
+  NORMAL_CUBEVIEW_CHECKLIST,
+  getSeverityRuleMap,
+  normalizeSeverity,
+} from './checklistConfig.js';
 
 const FALLBACK_MODELS = [
   process.env.GEMINI_MODEL || 'gemini-2.5-flash',
@@ -55,14 +60,19 @@ STEP 2 - IF CUBE_VIEW, CLASSIFY THE SUB-TYPE (this determines which fixed
 checklist to use - read carefully, this matters):
 - FLASH: the report/cube view name starts with "FLH" or the notes
   explicitly say "Flash report"/"Flash cube view".
-- NEW_BUILD: the notes describe CREATING a brand new cube view and/or a
-  new Business Rule from scratch (not updating an existing one) - look for
-  words like "created", "new cube view", "new business rule", "profile
-  group", "UD8 members", or report names ending in "_DATA"/"_DATA1"
-  (these indicate a newly-built source/data cube view pair).
-- NORMAL: everything else - updating margins, formatting, data, or
-  content on an EXISTING report/cube view. This is the default and most
-  common case.
+- NEW_BUILD: ONLY when the notes explicitly describe building a brand-new
+  cube view report and/or brand-new Business Rule from scratch (not updating
+  an existing report) - look for explicit phrases like "new cube view",
+  "new business rule", "new profile group", "brand new", "from scratch",
+  or source/data cube view pairs ending in "_DATA"/"_DATA1".
+  IMPORTANT: Do NOT choose NEW_BUILD merely because the notes contain the
+  word "created" (e.g. "created backup as _ORG", "created column",
+  "created remediation file"), or mention "UD8 members", "FDX", margins,
+  formatting, or changes on an existing report (like OPUPLN_RPT_* or
+  PWRJOB_RPT_*). Modifying or fixing an existing cube view is ALWAYS NORMAL.
+- NORMAL: everything else - updating margins, formatting, data, FDX/UD8,
+  rows/columns, backups (_ORG), or content on an EXISTING report/cube view.
+  This is the default and most common case. When in doubt, choose NORMAL.
 
 STEP 3 - BUILD THE "rc" OBJECT (always populate this, regardless of ticket_type)
 {
@@ -221,55 +231,15 @@ Do not add markdown code fences, backticks, or any explanatory text before
 or after the JSON. Output must be valid, parseable JSON.`;
 }
 
-const SEVERITY_RULES = {
-  BOOK: {
-    1: 'High',
-    2: 'Medium',
-    3: 'High',
-    4: 'Critical',
-    5: 'High',
-    6: 'High',
-    7: 'Medium',
-    8: 'High',
-    9: 'High',
-  },
-  PARAMETER_CHANGE: {
-    1: 'High',
-    2: 'High',
-    3: 'High',
-    4: 'Critical',
-  },
-  CUBE_VIEW: {
-    1: 'High',
-    2: 'Medium',
-    3: 'High',
-    4: 'High',
-    5: 'High',
-    6: 'Medium',
-    7: 'High',
-    8: 'Medium',
-    9: 'High',
-  },
-  DASHBOARD: {
-    1: 'Critical',
-    2: 'Medium',
-    3: 'High',
-    4: 'High',
-    5: 'High',
-    6: 'High',
-    7: 'Medium',
-    8: 'High',
-    9: 'High',
-    10: 'Medium',
-    11: 'High',
-    12: 'Medium',
-  },
-};
+const EXPLICIT_NEW_BUILD_RE = /\b(new\s+(cube\s*view|report|business\s*rule|profile\s*group)|creat(?:e|ed|ing)\s+(?:a\s+|the\s+)?new\s+(cube\s*view|report|business\s*rule|profile\s*group)|brand\s*new|from\s+scratch|source\s+cube\s*views?)\b|_[Dd][Aa][Tt][Aa]1?\b/;
+const NEW_BUILD_QUESTION_RE = /profile group|source cube views|business rule|test file is created/i;
+const FLASH_QUESTION_RE = /fits in one page/i;
+const TIME_2MIN_QUESTION_RE = /time taken to run the report/i;
 
 // ============================================================
 // Parser — mirrors "Code in JavaScript2" from n8n exactly
 // ============================================================
-function parseAndEnrich(rawText, formData) {
+export function parseAndEnrich(rawText, formData) {
   const cleaned = rawText.trim()
     .replace(/^```json\s*/i, '')
     .replace(/^```\s*/i, '')
@@ -333,23 +303,6 @@ function parseAndEnrich(rawText, formData) {
     parsed.rc.testing_is_bat = testing === 'bat';
     parsed.rc.testing_is_regression = testing === 'regression';
     parsed.rc.testing_is_hotfix = testing === 'hotfix';
-
-    // Compute real test case counts
-    let executed = 0, passed = 0, failed = 0;
-    if (parsed.tc_cube_view && Array.isArray(parsed.tc_cube_view.modules)) {
-      for (const mod of parsed.tc_cube_view.modules) {
-        if (!Array.isArray(mod.checklist)) continue;
-        for (const item of mod.checklist) {
-          executed++;
-          if (item.yes_mark === '\u2611') passed++;
-          else if (item.no_mark === '\u2611') failed++;
-        }
-      }
-    }
-    parsed.rc.tc_executed = executed;
-    parsed.rc.tc_passed = passed;
-    parsed.rc.tc_failed = failed;
-    parsed.rc.review_tc_count = executed;
   }
 
   if (parsed.tc_cube_view) {
@@ -391,28 +344,56 @@ function parseAndEnrich(rawText, formData) {
     parsed.tc_cube_view.total_label = typeLabels[parsed.ticket_type] || 'Total Reports';
     parsed.tc_cube_view.tc_per_label = typePerLabels[parsed.ticket_type] || 'Testcases per Report';
 
-    // Ensure 9th row for standard Cube View checklists
+    // Normalize Cube View sub-type and checklist items cleanly
     if (Array.isArray(parsed.tc_cube_view.modules)) {
-      const isNormalCubeView = parsed.ticket_type === 'CUBE_VIEW' &&
-        (!parsed.tc_cube_view.doc_title || parsed.tc_cube_view.doc_title.includes('CUBEVIEW TASK REVIEW CHECKLIST')) &&
-        !parsed.tc_cube_view.doc_title?.includes('FLASH');
+      if (parsed.ticket_type === 'CUBE_VIEW') {
+        const updatesText = formData?.updates || '';
+        const rawSub = (parsed.cube_view_subtype || '').toUpperCase();
+        const isFlashTitle = /FLASH/i.test(parsed.tc_cube_view.doc_title || '');
+        const hasFlashQ = parsed.tc_cube_view.modules.some(
+          m => Array.isArray(m.checklist) && m.checklist.some(i => FLASH_QUESTION_RE.test(i.parameter || ''))
+        );
+        const hasNewBuildQ = parsed.tc_cube_view.modules.some(
+          m => Array.isArray(m.checklist) && m.checklist.some(i => NEW_BUILD_QUESTION_RE.test(i.parameter || ''))
+        );
 
-      if (isNormalCubeView) {
+        let effectiveSub = 'NORMAL';
+        if (rawSub === 'FLASH' || isFlashTitle || hasFlashQ) {
+          effectiveSub = 'FLASH';
+        } else if ((rawSub === 'NEW_BUILD' || hasNewBuildQ) && EXPLICIT_NEW_BUILD_RE.test(updatesText)) {
+          effectiveSub = 'NEW_BUILD';
+        }
+        parsed.cube_view_subtype = effectiveSub;
+
         for (const mod of parsed.tc_cube_view.modules) {
           if (!Array.isArray(mod.checklist)) continue;
-          const has9th = mod.checklist.some(item =>
-            item.parameter && item.parameter.toLowerCase().includes('time taken to run the report')
-          );
-          if (!has9th) {
-            mod.checklist.push({
-              sno: String(mod.checklist.length + 1),
-              parameter: 'Check whether the time taken to run the report are less than 2 mins',
-              severity: 'High',
-              yes_mark: '\u2611',
-              no_mark: '\u2610',
-              na_mark: '\u2610'
-            });
+
+          if (effectiveSub === 'NORMAL') {
+            mod.category_label = 'Cube View Configurations';
+            const modHasNewBuildQ = mod.checklist.some(i => NEW_BUILD_QUESTION_RE.test(i.parameter || ''));
+            if (modHasNewBuildQ) {
+              // AI misclassified an existing Cube View update as NEW_BUILD — restore canonical 9 NORMAL items
+              mod.checklist = NORMAL_CUBEVIEW_CHECKLIST.map(item => ({
+                ...item,
+                yes_mark: '\u2611',
+                no_mark: '\u2610',
+                na_mark: '\u2610',
+              }));
+            } else if (!mod.checklist.some(i => TIME_2MIN_QUESTION_RE.test(i.parameter || ''))) {
+              mod.checklist.push({
+                sno: String(mod.checklist.length + 1),
+                parameter: 'Check whether the time taken to run the report are less than 2 mins',
+                severity: 'High',
+                yes_mark: '\u2611',
+                no_mark: '\u2610',
+                na_mark: '\u2610',
+              });
+            }
+          } else {
+            // FLASH (8 items) and NEW_BUILD (9 items) must never get the NORMAL 2-min check appended
+            mod.checklist = mod.checklist.filter(i => !TIME_2MIN_QUESTION_RE.test(i.parameter || ''));
           }
+
           mod.checklist.forEach((item, idx) => {
             item.sno = String(idx + 1);
           });
@@ -420,17 +401,12 @@ function parseAndEnrich(rawText, formData) {
       }
 
       // Enforce deterministic severity mapping across all modules and checklist items
-      const ruleMap = SEVERITY_RULES[parsed.ticket_type] || SEVERITY_RULES.CUBE_VIEW;
       for (const mod of parsed.tc_cube_view.modules) {
         if (!Array.isArray(mod.checklist)) continue;
+        const ruleMap = getSeverityRuleMap(parsed.ticket_type, parsed.cube_view_subtype, mod.checklist);
         mod.checklist.forEach((item, idx) => {
           const snoNum = Number(item.sno) || (idx + 1);
-          let sev = item.severity || ruleMap[snoNum] || 'High';
-          if (/cric?tical/i.test(sev)) sev = 'Critical';
-          else if (/high/i.test(sev)) sev = 'High';
-          else if (/med/i.test(sev)) sev = 'Medium';
-          else if (/low/i.test(sev)) sev = 'Low';
-          item.severity = sev;
+          item.severity = normalizeSeverity(item.severity, ruleMap[snoNum]);
         });
       }
     }
@@ -443,6 +419,25 @@ function parseAndEnrich(rawText, formData) {
     parsed.tc_cube_view.total_reports = modCount || 2;
     parsed.tc_cube_view.tc_per_report = perReport;
     parsed.tc_cube_view.total_testcase = parsed.tc_cube_view.total_reports * perReport;
+  }
+
+  // Compute real test case counts after checklist normalization so RC stays in sync
+  if (parsed.rc) {
+    let executed = 0, passed = 0, failed = 0;
+    if (parsed.tc_cube_view && Array.isArray(parsed.tc_cube_view.modules)) {
+      for (const mod of parsed.tc_cube_view.modules) {
+        if (!Array.isArray(mod.checklist)) continue;
+        for (const item of mod.checklist) {
+          executed++;
+          if (item.yes_mark === '\u2611') passed++;
+          else if (item.no_mark === '\u2611') failed++;
+        }
+      }
+    }
+    parsed.rc.tc_executed = executed;
+    parsed.rc.tc_passed = passed;
+    parsed.rc.tc_failed = failed;
+    parsed.rc.review_tc_count = executed;
   }
 
   return parsed;
