@@ -3,6 +3,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import PizZip from 'pizzip';
 import Docxtemplater from 'docxtemplater';
+import { getSeverityRuleMap, normalizeSeverity } from './checklistConfig.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -50,51 +51,6 @@ function resolveRCTemplate() {
   }
   return null; // RC is optional — TC-only mode if not found
 }
-
-const SEVERITY_RULES = {
-  BOOK: {
-    1: 'High',
-    2: 'Medium',
-    3: 'High',
-    4: 'Critical',
-    5: 'High',
-    6: 'High',
-    7: 'Medium',
-    8: 'High',
-    9: 'High',
-  },
-  PARAMETER_CHANGE: {
-    1: 'High',
-    2: 'High',
-    3: 'High',
-    4: 'Critical',
-  },
-  CUBE_VIEW: {
-    1: 'High',
-    2: 'Medium',
-    3: 'High',
-    4: 'High',
-    5: 'High',
-    6: 'Medium',
-    7: 'High',
-    8: 'Medium',
-    9: 'High',
-  },
-  DASHBOARD: {
-    1: 'Critical',
-    2: 'Medium',
-    3: 'High',
-    4: 'High',
-    5: 'High',
-    6: 'High',
-    7: 'Medium',
-    8: 'High',
-    9: 'High',
-    10: 'Medium',
-    11: 'High',
-    12: 'Medium',
-  },
-};
 
 function renderDocx(templatePath, data) {
   const content = fs.readFileSync(templatePath);
@@ -191,7 +147,7 @@ export async function generateDocument(formData, aiData) {
     ? tcData.modules[0].checklist.length
     : 0;
 
-  const perReport = Number(tcData.tc_per_report) || firstModChecklistCount || (ticketType === 'CUBE_VIEW' ? 9 : 8);
+  const perReport = firstModChecklistCount || Number(tcData.tc_per_report) || (ticketType === 'CUBE_VIEW' ? 9 : 8);
   const totalReports = Number(tcData.total_reports) || (modCount > 0 ? modCount : 2);
   const totalTestcase = Number(tcData.total_testcase) || (totalReports * perReport);
 
@@ -201,22 +157,16 @@ export async function generateDocument(formData, aiData) {
 
   // Ensure module_number and severity are present (template needs both)
   if (Array.isArray(tcData.modules)) {
-    const ruleMap = SEVERITY_RULES[ticketType] || SEVERITY_RULES.CUBE_VIEW;
     tcData.modules = tcData.modules.map((m, i) => {
-      const checklist = Array.isArray(m.checklist)
-        ? m.checklist.map((item, idx) => {
-          const snoNum = Number(item.sno) || (idx + 1);
-          let sev = item.severity || ruleMap[snoNum] || 'High';
-          if (/cric?tical/i.test(sev)) sev = 'Critical';
-          else if (/high/i.test(sev)) sev = 'High';
-          else if (/med/i.test(sev)) sev = 'Medium';
-          else if (/low/i.test(sev)) sev = 'Low';
-          return {
-            ...item,
-            severity: sev,
-          };
-        })
-        : [];
+      const checklistItems = Array.isArray(m.checklist) ? m.checklist : [];
+      const ruleMap = getSeverityRuleMap(ticketType, aiData.cube_view_subtype, checklistItems);
+      const checklist = checklistItems.map((item, idx) => {
+        const snoNum = Number(item.sno) || (idx + 1);
+        return {
+          ...item,
+          severity: normalizeSeverity(item.severity, ruleMap[snoNum]),
+        };
+      });
       return {
         ...m,
         module_number: m.module_number || String(i + 1),
